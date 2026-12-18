@@ -116,54 +116,33 @@ export default function SellPage() {
   const commit = useMutation({
     mutationFn: async () => {
       if (cart.length === 0) throw new Error("No products selected");
-      let custId: string | null = customerId || null;
-      if (!custId && customerName) {
-        const { data: c, error } = await supabase.from("customers").insert({
-          first_name: newCustomer.first_name.trim() || null,
-          last_name: newCustomer.last_name.trim() || null,
-          name: customerName,
-          phone: newCustomer.phone.trim() || null,
-          instagram_handle: newCustomer.instagram.trim() || null,
-          address: newCustomer.address.trim() || null,
-          city: newCustomer.city.trim() || null,
-        }).select("id").single();
-        if (error) throw error;
-        custId = c.id;
-      }
-      const { data: userData } = await supabase.auth.getUser();
-      const { data: partner } = await supabase.from("partners").select("id").eq("user_id", userData.user?.id ?? "").maybeSingle();
-      const { data: saleNo, error: noErr } = await supabase.rpc("next_doc_no", { p_type: "sale" });
-      if (noErr) throw noErr;
-
-      const { data: saleRow, error: saleErr } = await supabase.from("sales").insert({
-        sale_no: saleNo as string, customer_id: custId, sold_by: partner?.id ?? null,
-        status: "draft", payment_status: "paid", subtotal, discount: disc,
-        delivery_fee: round3(Number(deliveryFee) || 0), delivery_billed: billedDelivery,
-        gst_rate: gstRate, gst_amount: gst, total, created_by: userData.user?.id,
-      }).select("id").single();
-      if (saleErr) throw saleErr;
-
-      const items = cart.map((l) => ({
-        sale_id: saleRow.id, product_id: l.product.id, description: l.product.name,
-        qty: l.qty, unit_price: l.unitPrice, line_total: round3(l.qty * l.unitPrice),
-      }));
-      const { error: itemsErr } = await supabase.from("sale_items").insert(items);
-      if (itemsErr) throw itemsErr;
-
-      const { error: confErr } = await supabase.rpc("confirm_sale", { p_sale_id: saleRow.id });
-      if (confErr) {
-        await supabase.from("sale_items").delete().eq("sale_id", saleRow.id);
-        await supabase.from("sales").delete().eq("id", saleRow.id);
-        throw confErr;
-      }
-
-      // Packaging — applied within the sale process (Prepare: Product & Packages).
+      // One database transaction: customer + sale + items + confirm + packaging.
+      // Totals are recalculated in the database; if any step fails nothing is
+      // saved and no sale number is used up, so retrying is always safe.
       const packItems = Object.entries(packQty).filter(([, q]) => q > 0).map(([asset_id, qty]) => ({ asset_id, qty }));
-      if (packItems.length) {
-        const { error: packErr } = await supabase.rpc("pack_sale", { p_sale_id: saleRow.id, p_items: packItems });
-        if (packErr) throw packErr;
-      }
-      return saleRow.id;
+      const { data: saleId, error } = await supabase.rpc("create_sale", {
+        p_customer_id: customerId || undefined,
+        p_customer: !customerId && customerName ? {
+          first_name: newCustomer.first_name.trim(),
+          last_name: newCustomer.last_name.trim(),
+          phone: newCustomer.phone.trim(),
+          instagram_handle: newCustomer.instagram.trim(),
+          address: newCustomer.address.trim(),
+          city: newCustomer.city.trim(),
+        } : undefined,
+        p_sale: {
+          discount: disc,
+          delivery_fee: round3(Number(deliveryFee) || 0),
+          delivery_billed: billedDelivery,
+        },
+        p_items: cart.map((l) => ({
+          product_id: l.product.id, description: l.product.name,
+          qty: l.qty, unit_price: l.unitPrice,
+        })),
+        p_pack: packItems,
+      });
+      if (error) throw error;
+      return saleId as string;
     },
     onSuccess: () => {
       toast.success(t("sell.orderCreated"));

@@ -11,7 +11,7 @@ import { AppSidebar } from "@/components/app-sidebar";
 import { Brand } from "@/components/brand";
 import { NotificationBell } from "@/components/notifications";
 
-export function AppTopbar({ partnerName }: { partnerName: string }) {
+export function AppTopbar({ partnerName, isStaff = false }: { partnerName: string; isStaff?: boolean }) {
   const { t } = useI18n();
   const router = useRouter();
   const [drawer, setDrawer] = useState(false);
@@ -58,7 +58,7 @@ export function AppTopbar({ partnerName }: { partnerName: string }) {
         <div className="fixed inset-0 z-40 lg:hidden">
           <div className="absolute inset-0 bg-black/40" onClick={() => setDrawer(false)} />
           <div className="absolute inset-y-0 start-0 w-72 max-w-[80%] shadow-xl">
-            <AppSidebar onNavigate={() => setDrawer(false)} />
+            <AppSidebar onNavigate={() => setDrawer(false)} isStaff={isStaff} />
           </div>
         </div>
       )}

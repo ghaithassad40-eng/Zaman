@@ -1826,6 +1826,16 @@ export type Database = {
         Returns: undefined
       }
       confirm_sale: { Args: { p_sale_id: string }; Returns: undefined }
+      create_sale: {
+        Args: {
+          p_customer?: Json
+          p_customer_id?: string
+          p_items: Json
+          p_pack?: Json
+          p_sale: Json
+        }
+        Returns: string
+      }
       convert_historicals_to_sales: {
         Args: { p_date: string }
         Returns: {
