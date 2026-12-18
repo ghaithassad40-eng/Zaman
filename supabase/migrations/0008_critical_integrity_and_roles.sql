@@ -1,29 +1,23 @@
 -- ============================================================================
--- Zaman Watch — Critical fixes: sale integrity, roles, anonymous access
+-- Zaman Watch — Critical fixes: sale integrity, roles, public cost leak
 --
--- The live database has drifted from this folder (many tables and functions
--- exist only in production). This migration is therefore written to be
--- ADDITIVE: it does not redefine confirm_sale / pack_sale / claim_partner_seat
--- or any other function whose live body is not in this repo. It adds guard
--- triggers, RESTRICTIVE policies and grants instead, and skips any table that
--- does not exist.
+-- Written against the live schema (pulled 2026-12-18). Additive: it does not
+-- redefine confirm_sale / pack_sale / claim_partner_seat; it adds guard
+-- triggers, RESTRICTIVE policies and column grants.
 --
---   1. Anonymous callers can no longer execute business functions
---      (e.g. next_doc_no, which let anyone burn invoice numbers). Functions
---      used inside RLS policies stay executable so the public shop keeps
---      working (see 0006).
---   2. The public shop (anon) can read only the product and company columns it
---      displays — never cost prices or the Shein import key.
---   3. Anonymous / non-partner review submissions are forced to "pending".
---   4. Sales: totals are recalculated in the database from sale_items, and a
---      sale cannot be confirmed twice (no double stock deduction / cash).
---   5. create_sale(): one transaction for customer + sale + items + confirm +
---      packaging. Any failure rolls everything back, including the sale
---      number, so there are no duplicate sales and no numbering gaps.
---   6. Roles: "staff" can no longer see or change banks, cash, dividends,
---      fiscal closes, etc., can't edit company settings, and no non-admin can
---      change anyone's role, admin flag or ownership share (including their
---      own).
+--   1. The public shop (anon) could read products.actual_cost,
+--      historical_revenue, avg_selling_price, etc. through the
+--      anon_read_active_products policy. anon now gets only the columns the
+--      catalogue shows. company_settings likewise never exposes import_api_key.
+--   2. Sales: totals are recalculated in the database from sale_items, only a
+--      draft can be confirmed, and stock can leave only once per sale.
+--   3. create_sale(): customer + sale + items + confirm + packaging in one
+--      transaction. A failure rolls everything back, including the sale
+--      number: no duplicate sales, no numbering gaps.
+--   4. Roles: "staff" can no longer see or change banks, cash, dividends,
+--      fiscal closes, depreciation or vendor payments (except rows belonging
+--      to a sale), can't edit company settings, and no non-admin can change
+--      anyone's role, admin flag or ownership share (including their own).
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -60,53 +54,7 @@ language sql stable as $$
 $$;
 
 -- ----------------------------------------------------------------------------
--- 1. Function execute privileges
--- ----------------------------------------------------------------------------
-do $$
-declare f record;
-begin
-  -- Keep authenticated / service_role access, remove PUBLIC + anon.
-  for f in
-    select p.oid::regprocedure as sig
-    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.prokind = 'f'
-      and not exists (select 1 from pg_depend d
-                      where d.objid = p.oid and d.deptype = 'e')  -- skip extension functions
-  loop
-    execute format('grant execute on function %s to authenticated', f.sig);
-    if exists (select 1 from pg_roles where rolname = 'service_role') then
-      execute format('grant execute on function %s to service_role', f.sig);
-    end if;
-    execute format('revoke execute on function %s from public', f.sig);
-    if exists (select 1 from pg_roles where rolname = 'anon') then
-      execute format('revoke execute on function %s from anon', f.sig);
-    end if;
-  end loop;
-
-  if not exists (select 1 from pg_roles where rolname = 'anon') then return; end if;
-
-  -- Re-grant to anon: functions referenced by RLS policies (anon evaluates
-  -- policies on the shop tables — see 0006), plus the shop's own RPCs.
-  for f in
-    select distinct p.oid::regprocedure as sig
-    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.prokind = 'f'
-      and (
-        p.proname in ('submit_product_request')
-        or exists (
-          select 1 from pg_policies pol
-          where pol.schemaname = 'public'
-            and (coalesce(pol.qual, '') || ' ' || coalesce(pol.with_check, ''))
-                ~ ('(^|[^a-z0-9_])' || p.proname || '\s*\(')
-        )
-      )
-  loop
-    execute format('grant execute on function %s to anon', f.sig);
-  end loop;
-end $$;
-
--- ----------------------------------------------------------------------------
--- 2. Anonymous column access for the public shop
+-- 1. Anonymous column access for the public shop
 -- ----------------------------------------------------------------------------
 do $$
 declare cols text;
@@ -139,30 +87,7 @@ begin
 end $$;
 
 -- ----------------------------------------------------------------------------
--- 3. Reviews from the public are always pending
--- ----------------------------------------------------------------------------
-create or replace function public.zw_tg_review_force_pending() returns trigger
-language plpgsql security definer set search_path = public as $$
-begin
-  if not is_partner() then
-    new.status := 'pending';
-    new.approved_at := null;
-    new.approved_by := null;
-  end if;
-  return new;
-end; $$;
-
-do $$ begin
-  if to_regclass('public.product_reviews') is not null then
-    drop trigger if exists zw_review_force_pending on public.product_reviews;
-    create trigger zw_review_force_pending
-      before insert or update on public.product_reviews
-      for each row execute function public.zw_tg_review_force_pending();
-  end if;
-end $$;
-
--- ----------------------------------------------------------------------------
--- 4. Sale integrity
+-- 2. Sale integrity
 -- ----------------------------------------------------------------------------
 
 -- Line totals are always qty × unit price.
@@ -252,7 +177,7 @@ create trigger zw_no_double_sale_out
   for each row execute function public.zw_tg_no_double_sale_out();
 
 -- ----------------------------------------------------------------------------
--- 5. create_sale — the whole checkout in one transaction
+-- 3. create_sale — the whole checkout in one transaction
 --
 -- p_customer: null, or {first_name,last_name,phone,instagram_handle,address,city}
 --             (ignored when p_customer_id is given)
@@ -332,10 +257,10 @@ revoke execute on function public.create_sale(jsonb, jsonb, uuid, jsonb, jsonb) 
 grant execute on function public.create_sale(jsonb, jsonb, uuid, jsonb, jsonb) to authenticated;
 
 -- ----------------------------------------------------------------------------
--- 6. Roles
+-- 4. Roles
 -- ----------------------------------------------------------------------------
 
--- 6a. Partners table: only admins may add/remove partners or change anyone's
+-- 4a. Partners table: only admins may add/remove partners or change anyone's
 --     role, admin flag or ownership share. Everyone else may edit only the
 --     contact details on their own row. Trusted SECURITY DEFINER functions
 --     (e.g. claim_partner_seat) and the service role are not affected.
@@ -369,7 +294,7 @@ create trigger zw_partners_guard
   before insert or update or delete on public.partners
   for each row execute function public.zw_tg_partners_guard();
 
--- 6b. Finance tables: staff are shut out (RESTRICTIVE = ANDed with the
+-- 4b. Finance tables: staff are shut out (RESTRICTIVE = ANDed with the
 --     existing partner policies). Staff may still see/update the cash rows
 --     that belong to a sale, so editing a sale keeps its cash in sync.
 do $$
@@ -377,7 +302,7 @@ declare t text;
 begin
   foreach t in array array[
     'accounts','bank_statement_lines','dividends','dividend_shares',
-    'fiscal_closes','depreciation_postings','vendor_transactions'
+    'fiscal_closes','depreciation_postings'
   ] loop
     if to_regclass('public.' || t) is not null then
       execute format('drop policy if exists zw_finance_only on public.%I', t);
@@ -389,26 +314,30 @@ begin
     end if;
   end loop;
 
-  if to_regclass('public.cash_transactions') is not null then
-    drop policy if exists zw_finance_only on public.cash_transactions;
-    drop policy if exists zw_finance_read on public.cash_transactions;
-    drop policy if exists zw_finance_ins on public.cash_transactions;
-    drop policy if exists zw_finance_upd on public.cash_transactions;
-    drop policy if exists zw_finance_del on public.cash_transactions;
-    create policy zw_finance_read on public.cash_transactions as restrictive
-      for select to authenticated using (zw_is_finance_user() or ref_table = 'sales');
-    create policy zw_finance_upd on public.cash_transactions as restrictive
-      for update to authenticated
-      using (zw_is_finance_user() or ref_table = 'sales')
-      with check (zw_is_finance_user() or ref_table = 'sales');
-    create policy zw_finance_ins on public.cash_transactions as restrictive
-      for insert to authenticated with check (zw_is_finance_user());
-    create policy zw_finance_del on public.cash_transactions as restrictive
-      for delete to authenticated using (zw_is_finance_user());
-  end if;
+  -- Cash and courier (vendor) ledgers: staff may read/update only the rows
+  -- that belong to a sale, so editing a sale keeps its money in sync.
+  foreach t in array array['cash_transactions','vendor_transactions'] loop
+    if to_regclass('public.' || t) is not null then
+      execute format('drop policy if exists zw_finance_only on public.%I', t);
+      execute format('drop policy if exists zw_finance_read on public.%I', t);
+      execute format('drop policy if exists zw_finance_ins on public.%I', t);
+      execute format('drop policy if exists zw_finance_upd on public.%I', t);
+      execute format('drop policy if exists zw_finance_del on public.%I', t);
+      execute format($p$create policy zw_finance_read on public.%I as restrictive
+        for select to authenticated using (zw_is_finance_user() or ref_table = 'sales')$p$, t);
+      execute format($p$create policy zw_finance_upd on public.%I as restrictive
+        for update to authenticated
+        using (zw_is_finance_user() or ref_table = 'sales')
+        with check (zw_is_finance_user() or ref_table = 'sales')$p$, t);
+      execute format($p$create policy zw_finance_ins on public.%I as restrictive
+        for insert to authenticated with check (zw_is_finance_user())$p$, t);
+      execute format($p$create policy zw_finance_del on public.%I as restrictive
+        for delete to authenticated using (zw_is_finance_user())$p$, t);
+    end if;
+  end loop;
 end $$;
 
--- 6c. Company settings: everyone signed in may read (the sell screen needs the
+-- 4c. Company settings: everyone signed in may read (the sell screen needs the
 --     tax rate), only finance users may change them.
 drop policy if exists zw_settings_write_ins on public.company_settings;
 drop policy if exists zw_settings_write_upd on public.company_settings;
@@ -434,7 +363,7 @@ begin
   if not exists (select 1 from pg_roles where rolname = 'anon') then return; end if;
   foreach f in array array[
     'public.zw_is_admin()', 'public.zw_is_finance_user()', 'public.zw_is_direct_api_call()',
-    'public.zw_tg_review_force_pending()', 'public.zw_tg_sale_item_line_total()',
+    'public.zw_tg_sale_item_line_total()',
     'public.zw_tg_sale_totals()', 'public.zw_tg_sale_confirm_once()', 'public.zw_tg_no_double_sale_out()',
     'public.zw_tg_partners_guard()', 'public.create_sale(jsonb, jsonb, uuid, jsonb, jsonb)'
   ] loop

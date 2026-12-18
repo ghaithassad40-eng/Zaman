@@ -1,0 +1,1 @@
+alter table products add column if not exists expected_selling_price numeric(14,3);
