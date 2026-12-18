@@ -25,7 +25,8 @@ import { useI18n } from "@/lib/i18n/provider";
 import type { DictKey } from "@/lib/i18n/dictionaries";
 import { cn } from "@/lib/utils";
 
-const NAV: { href: string; key: DictKey; icon: React.ElementType }[] = [
+// finance: hidden from staff (the database also blocks these for staff).
+const NAV: { href: string; key: DictKey; icon: React.ElementType; finance?: boolean }[] = [
   { href: "/", key: "nav.dashboard", icon: LayoutDashboard },
   { href: "/products", key: "nav.products", icon: Watch },
   { href: "/pricing", key: "nav.pricing", icon: Calculator },
@@ -33,18 +34,18 @@ const NAV: { href: string; key: DictKey; icon: React.ElementType }[] = [
   { href: "/sales", key: "nav.sales", icon: Receipt },
   { href: "/requests", key: "nav.requests", icon: Inbox },
   { href: "/reviews", key: "nav.reviews", icon: Star },
-  { href: "/banks", key: "nav.banks", icon: Landmark },
-  { href: "/vendors", key: "nav.vendors", icon: Truck },
-  { href: "/fixed-assets", key: "nav.fixedAssets", icon: Building2 },
-  { href: "/reports", key: "nav.reports", icon: BarChart3 },
-  { href: "/dividends", key: "nav.dividends", icon: HandCoins },
-  { href: "/partner-withdraw", key: "nav.partnerWithdraw", icon: Gift },
-  { href: "/analytics", key: "nav.analytics", icon: LineChart },
+  { href: "/banks", key: "nav.banks", icon: Landmark, finance: true },
+  { href: "/vendors", key: "nav.vendors", icon: Truck, finance: true },
+  { href: "/fixed-assets", key: "nav.fixedAssets", icon: Building2, finance: true },
+  { href: "/reports", key: "nav.reports", icon: BarChart3, finance: true },
+  { href: "/dividends", key: "nav.dividends", icon: HandCoins, finance: true },
+  { href: "/partner-withdraw", key: "nav.partnerWithdraw", icon: Gift, finance: true },
+  { href: "/analytics", key: "nav.analytics", icon: LineChart, finance: true },
   { href: "/customers", key: "nav.customers", icon: Users },
   { href: "/settings", key: "nav.settings", icon: Settings },
 ];
 
-export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
+export function AppSidebar({ onNavigate, isStaff = false }: { onNavigate?: () => void; isStaff?: boolean }) {
   const pathname = usePathname();
   const { t } = useI18n();
 
@@ -54,7 +55,7 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
         <Brand />
       </div>
       <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-        {NAV.map(({ href, key, icon: Icon }) => {
+        {NAV.filter((n) => !(isStaff && n.finance)).map(({ href, key, icon: Icon }) => {
           const active = href === "/" ? pathname === "/" : pathname.startsWith(href);
           return (
             <Link
